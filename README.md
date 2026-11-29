@@ -2,51 +2,85 @@
 
 ## 概要
 
-PythonとDjangoを使用したPC向けシステム監視アプリケーションです。
+ServerMonitorは、PythonとDjangoを使用して開発したPC向けシステム監視アプリケーションです。
 
-CPU・メモリ・ディスクなどのシステム情報を取得し、WebSocketを利用してリアルタイムにダッシュボードへ表示します。
+CPU・メモリ・ディスクなどのシステム情報を取得し、WebSocketを利用してブラウザ上のダッシュボードにリアルタイムで表示します。
+
+また、監視データをSQLiteに保存し、過去の監視履歴をグラフで確認できます。
 
 ## 主な機能
 
-- CPU使用率の監視
-- メモリ使用率の監視
-- ディスク使用率の監視
+- CPU使用率のリアルタイム監視
+- メモリ使用率のリアルタイム監視
+- ディスク使用率のリアルタイム監視
+- ネットワーク送受信量の取得・記録
 - WebSocketによるリアルタイムデータ配信
 - Chart.jsによるグラフ表示
 - SQLiteへの監視履歴保存
-- MonitoringSessionによる監視セッション管理
+- 監視セッションの開始・終了管理
 - Heartbeatによるクライアントの死活監視
-- 異常終了した監視セッションの自動復旧
 - 複数ブラウザ接続の管理
+- 異常終了した監視セッションの自動復旧
 
 ## 使用技術
 
 | 分類 | 技術 |
 |---|---|
-| 言語 | Python |
-| Webフレームワーク | Django |
+| 言語 | Python 3.14 |
+| Webフレームワーク | Django 6.1 |
 | ASGIサーバー | Daphne |
 | 非同期通信 | Django Channels / WebSocket |
 | データベース | SQLite |
 | システム情報取得 | psutil |
-| グラフ表示 | Chart.js |
+| グラフ描画 | Chart.js |
+| フロントエンド | HTML / CSS / JavaScript |
+
+## ディレクトリ構成
+
+```text
+ServerMonitor/
+├── config/
+├── monitor/
+│   ├── migrations/
+│   ├── services/
+│   │   ├── collector.py
+│   │   ├── live_monitor.py
+│   │   ├── session_manager.py
+│   │   ├── storage.py
+│   │   └── system_info.py
+│   ├── static/
+│   │   └── monitor/
+│   │       ├── css/
+│   │       └── js/
+│   ├── templates/
+│   │   └── monitor/
+│   ├── consumers.py
+│   ├── models.py
+│   ├── routing.py
+│   ├── tests.py
+│   ├── urls.py
+│   └── views.py
+├── manage.py
+├── requirements.txt
+└── README.md
+```
 
 ## 開発環境の構築
 
-### 1. リポジトリを取得
+### 1. リポジトリのクローン
 
 ```bash
-git clone <リポジトリURL>
+git clone https://github.com/Milin00/ServerMonitor.git
 cd ServerMonitor
 ```
 
-### 2. Python仮想環境を作成
+### 2. Python仮想環境の作成
 
 ```bash
 python -m venv .venv
 ```
 
-### 3. 仮想環境を有効化
+### 3. 仮想環境の有効化
 
 PowerShell:
 
@@ -60,7 +94,7 @@ PowerShell:
 .\.venv\Scripts\Activate.bat
 ```
 
-### 4. 依存パッケージをインストール
+### 4. 依存パッケージのインストール
 
 ```bash
 pip install -r requirements.txt
@@ -72,30 +106,47 @@ pip install -r requirements.txt
 python manage.py migrate
 ```
 
-### 6. サーバーを起動
+### 6. サーバーの起動
 
 ```bash
 python manage.py runserver --noreload
 ```
 
-### 7. ダッシュボードにアクセス
+### 7. ダッシュボードへのアクセス
 
 http://127.0.0.1:8000/dashboard/
 
-## 監視の仕組み
+## システムの仕組み
 
-1. ブラウザからWebSocket接続を確立する。
-2. サーバー側で監視セッションを開始する。
-3. psutilを使用してシステム情報を取得する。
-4. WebSocket経由でブラウザへデータを配信する。
-5. 一定間隔で監視データをSQLiteに保存する。
-6. ブラウザからHeartbeatを送信し、接続状態を維持する。
-7. 異常終了したセッションは、次回接続時に復旧処理を実行する。
+### 1. システム情報の収集
+
+psutilを利用してCPU・メモリ・ディスクなどのシステム情報を取得します。
+
+### 2. リアルタイム通信
+
+Django ChannelsとWebSocketを利用して、取得したシステム情報をブラウザへ配信します。
+
+### 3. データの保存
+
+収集した監視データをSQLiteに保存します。監視セッションと監視データを関連付けることで、セッション単位で履歴を管理します。
+
+### 4. 接続状態の監視
+
+ブラウザから10秒間隔でHeartbeatを送信します。
+
+サーバー側では最終Heartbeat受信時刻を管理し、一定時間応答がないクライアントをタイムアウトとして処理します。
+
+### 5. 異常終了からの復旧
+
+サーバーの強制終了などによって監視セッションが異常な状態で残った場合、次回の監視開始時に復旧処理を実行します。
+
+異常終了したセッションを停止状態に変更し、新しい監視セッションを開始します。
 
 ## 今後の改善予定
 
-- 自動テストの実装
-- 例外処理の強化
-- ネットワーク使用量の可視化
-- 監視履歴画面の改善
-- セキュリティ対策の強化
+- 自動テストの拡充
+- DB保存・WebSocket通信の例外処理強化
+- ネットワーク使用量のグラフ表示
+- 監視セッション履歴画面の改善
+- 認証・アクセス制御の強化
+- UI / UXの改善
