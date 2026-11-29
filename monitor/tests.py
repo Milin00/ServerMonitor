@@ -545,6 +545,23 @@ class SystemCollectorTests(SimpleTestCase):
         self.assertIsInstance(result["timestamp"], str)
         self.assertIn("T", result["timestamp"])
 
+    
+    def test_collect_system_info_failure(self):
+        """システム情報の取得に失敗した場合、例外が伝播する"""
+
+        collector = SystemCollector()
+
+        with patch(
+            "monitor.services.collector.get_system_info",
+            side_effect=OSError("System information unavailable")
+        ):
+            with self.assertRaisesRegex(
+                OSError,
+                "System information unavailable"
+            ):
+                collector.collect()
+
+
 
 class SystemInfoTests(SimpleTestCase):
     """システム情報取得機能のテスト"""
@@ -1120,3 +1137,609 @@ class LiveMonitorTests(SimpleTestCase):
             finally:
                 if "client-1" in live_monitor._clients:
                     await live_monitor.stop_monitoring("client-1")
+
+    
+
+    async def test_restart_after_monitor_task_finished(self):
+        """監視タスク終了後、新しい接続で監視を再起動できる"""
+
+        self.reset_monitor_state()
+
+        # 前回の監視タスクが異常終了した状態を再現
+        async def failed_monitor():
+            raise RuntimeError("Previous monitor failed")
+
+        previous_task = asyncio.create_task(failed_monitor())
+
+        with self.assertRaises(RuntimeError):
+            await previous_task
+
+        live_monitor._monitor_task = previous_task
+        live_monitor._session_id = 122
+
+        with patch(
+            "monitor.services.live_monitor.recover_stale_sessions",
+            return_value=0
+        ) as mock_recover, patch(
+            "monitor.services.live_monitor.start_session",
+            return_value=SimpleNamespace(pk=123)
+        ) as mock_start, patch(
+            "monitor.services.live_monitor.stop_session"
+        ) as mock_stop, patch(
+            "monitor.services.live_monitor.monitor_loop",
+            new_callable=AsyncMock,
+            side_effect=self.wait_forever
+        ) as mock_loop:
+
+            try:
+                # 新しいクライアントから監視を開始
+                session_id = await live_monitor.start_monitoring(
+                    "client-2"
+                )
+
+                self.assertEqual(session_id, 123)
+
+                # 古いセッションの復旧確認と新規セッション開始
+                mock_recover.assert_called_once()
+                mock_start.assert_called_once()
+
+                # 新しい監視タスクが作成された
+                new_task = live_monitor._monitor_task
+
+                self.assertIsNot(new_task, previous_task)
+                self.assertFalse(new_task.done())
+
+                # 新しいクライアントが登録された
+                self.assertIn(
+                    "client-2",
+                    live_monitor._clients
+                )
+
+                await asyncio.sleep(0)
+
+                mock_loop.assert_awaited_once_with(123)
+
+            finally:
+                if "client-2" in live_monitor._clients:
+                    await live_monitor.stop_monitoring("client-2")
+
+            self.assertTrue(new_task.cancelled())
+            mock_stop.assert_called_once_with(123)
+
+        self.reset_monitor_state()
+
+
+
+class LiveMonitorLoopTests(SimpleTestCase):
+    """monitor_loopのタイムアウト処理をテスト"""
+
+    def reset_monitor_state(self):
+        live_monitor._clients.clear()
+        live_monitor._monitor_task = None
+        live_monitor._session_id = None
+
+    def immediate_database_call(self, func):
+        """DB処理をテスト内で即時実行する非同期ラッパー"""
+        async def wrapper(*args, **kwargs):
+            return func(*args, **kwargs)
+        return wrapper
+
+    async def test_monitor_timeout(self):
+        """Heartbeatタイムアウト時にクライアントを切断する"""
+
+        self.reset_monitor_state()
+
+        # タイムアウト済みのクライアントを登録
+        live_monitor._clients["client-1"] = (
+            live_monitor.time.monotonic()
+            - live_monitor.HEARTBEAT_TIMEOUT
+            - 1
+        )
+
+        live_monitor._session_id = 123
+        live_monitor._monitor_task = asyncio.current_task()
+
+        # チャネルレイヤーのモック
+        mock_channel_layer = MagicMock()
+        mock_channel_layer.send = AsyncMock()
+
+        with patch(
+            "monitor.services.live_monitor.SystemCollector"
+        ), patch(
+            "monitor.services.live_monitor.get_channel_layer",
+            return_value=mock_channel_layer
+        ), patch(
+            "monitor.services.live_monitor.stop_session"
+        ) as mock_stop, patch(
+            "monitor.services.live_monitor.database_sync_to_async",
+            side_effect=self.immediate_database_call
+        ):
+
+            await live_monitor.monitor_loop(123)
+
+        # クライアントが削除されている
+        self.assertNotIn("client-1", live_monitor._clients)
+
+        # タイムアウト通知が送信されている
+        mock_channel_layer.send.assert_awaited_once_with(
+            "client-1",
+            {"type": "monitor.timeout"}
+        )
+
+        # セッションが停止されている
+        mock_stop.assert_called_once_with(123)
+
+        # 監視状態がリセットされている
+        self.assertIsNone(live_monitor._monitor_task)
+        self.assertIsNone(live_monitor._session_id)
+        self.assertEqual(len(live_monitor._clients), 0)
+
+        self.reset_monitor_state()
+
+
+    async def test_save_metric_every_five_collections(self):
+        """監視データを5回取得するごとにDBへ保存する"""
+
+        self.reset_monitor_state()
+
+        # 接続中のクライアントを用意
+        live_monitor._clients["client-1"] = (
+            live_monitor.time.monotonic()
+        )
+
+        # 5回目のsleep後にクライアントを切断する
+        sleep_count = 0
+
+        async def mock_sleep(seconds):
+            nonlocal sleep_count
+            sleep_count += 1
+
+            if sleep_count == 5:
+                live_monitor._clients.clear()
+
+        test_data = {
+            "cpu": {"usage": 10.0},
+            "memory": {"percent": 40.0},
+            "disk": {"percent": 50.0},
+            "network": {
+                "bytes_sent": 1000,
+                "bytes_recv": 2000,
+            },
+        }
+
+        mock_channel_layer = MagicMock()
+        mock_channel_layer.group_send = AsyncMock()
+
+        mock_collector = MagicMock()
+        mock_collector.collect.return_value = test_data
+
+        with patch(
+            "monitor.services.live_monitor.SystemCollector",
+            return_value=mock_collector
+        ), patch(
+            "monitor.services.live_monitor.get_channel_layer",
+            return_value=mock_channel_layer
+        ), patch(
+            "monitor.services.live_monitor.save_system_metric"
+        ) as mock_save, patch(
+            "monitor.services.live_monitor.stop_session"
+        ), patch(
+            "monitor.services.live_monitor.database_sync_to_async",
+            side_effect=self.immediate_database_call
+        ), patch(
+            "monitor.services.live_monitor.asyncio.sleep",
+            side_effect=mock_sleep
+        ):
+
+            await live_monitor.monitor_loop(123)
+
+        # データ取得は5回
+        self.assertEqual(
+            mock_collector.collect.call_count, 5
+        )
+
+        # DB保存は1回
+        mock_save.assert_called_once_with(
+            test_data, 123
+        )
+
+        # WebSocket配信は5回
+        self.assertEqual(
+            mock_channel_layer.group_send.await_count, 5
+        )
+
+        # sleepも5回
+        self.assertEqual(sleep_count, 5)
+
+        self.reset_monitor_state()
+
+    
+
+    async def test_monitor_loop_collector_failure(self):
+        """Collectorの例外発生時にセッションを停止する"""
+
+        self.reset_monitor_state()
+
+        live_monitor._clients["client-1"] = (
+            live_monitor.time.monotonic()
+        )
+        live_monitor._monitor_task = asyncio.current_task()
+        live_monitor._session_id = 123
+
+        mock_collector = MagicMock()
+        mock_collector.collect.side_effect = OSError(
+            "System information unavailable"
+        )
+
+        mock_channel_layer = MagicMock()
+        mock_channel_layer.send = AsyncMock()
+        mock_channel_layer.group_send = AsyncMock()
+
+        with patch(
+            "monitor.services.live_monitor.SystemCollector",
+            return_value=mock_collector
+        ), patch(
+            "monitor.services.live_monitor.get_channel_layer",
+            return_value=mock_channel_layer
+        ), patch(
+            "monitor.services.live_monitor.stop_session"
+        ) as mock_stop, patch(
+            "monitor.services.live_monitor.database_sync_to_async",
+            side_effect=self.immediate_database_call
+        ):
+
+            await live_monitor.monitor_loop(123)
+
+        # Collectorは1回呼び出される
+        mock_collector.collect.assert_called_once()
+
+        # WebSocketへのデータ配信は行われない
+        mock_channel_layer.group_send.assert_not_awaited()
+
+        # クライアントに切断通知が送信される
+        mock_channel_layer.send.assert_awaited_once_with(
+            "client-1",
+            {"type": "monitor.timeout"}
+        )
+
+        # セッションが停止される
+        mock_stop.assert_called_once_with(123)
+
+        # 監視状態がリセットされる
+        self.assertEqual(len(live_monitor._clients), 0)
+        self.assertIsNone(live_monitor._monitor_task)
+        self.assertIsNone(live_monitor._session_id)
+
+        self.reset_monitor_state()
+
+    
+    async def test_database_save_failure_continues_monitoring(self):
+        """DB保存に失敗しても監視を継続する"""
+
+        self.reset_monitor_state()
+
+        live_monitor._clients["client-1"] = (
+            live_monitor.time.monotonic()
+        )
+
+        mock_collector = MagicMock()
+        mock_collector.collect.return_value = {
+            "cpu": {"usage": 10.0},
+            "memory": {"percent": 40.0},
+            "disk": {"percent": 50.0},
+            "network": {
+                "bytes_sent": 1000,
+                "bytes_recv": 2000,
+            },
+        }
+
+        mock_channel_layer = MagicMock()
+        mock_channel_layer.group_send = AsyncMock()
+
+        sleep_count = 0
+
+        async def mock_sleep(seconds):
+            nonlocal sleep_count
+            sleep_count += 1
+
+            # 6回目のsleep後に監視を終了させる
+            if sleep_count == 6:
+                live_monitor._clients.clear()
+
+        with patch(
+            "monitor.services.live_monitor.SystemCollector",
+            return_value=mock_collector
+        ), patch(
+            "monitor.services.live_monitor.get_channel_layer",
+            return_value=mock_channel_layer
+        ), patch(
+            "monitor.services.live_monitor.save_system_metric",
+            side_effect=OSError("Database write failed")
+        ) as mock_save, patch(
+            "monitor.services.live_monitor.stop_session"
+        ), patch(
+            "monitor.services.live_monitor.database_sync_to_async",
+            side_effect=self.immediate_database_call
+        ), patch(
+            "monitor.services.live_monitor.asyncio.sleep",
+            side_effect=mock_sleep
+        ):
+
+            await live_monitor.monitor_loop(123)
+
+        # 6回監視データを取得できた
+        self.assertEqual(
+            mock_collector.collect.call_count, 6
+        )
+
+        # WebSocket配信も6回実行された
+        self.assertEqual(
+            mock_channel_layer.group_send.await_count, 6
+        )
+
+        # 5回目のデータ保存は失敗した
+        mock_save.assert_called_once()
+
+        # 6回目まで監視が継続した
+        self.assertEqual(sleep_count, 6)
+
+        self.reset_monitor_state()
+
+
+    async def test_websocket_send_failure_stops_monitoring(self):
+        """WebSocket配信に失敗した場合、監視を停止する"""
+
+        self.reset_monitor_state()
+
+        live_monitor._clients["client-1"] = (
+            live_monitor.time.monotonic()
+        )
+
+        mock_collector = MagicMock()
+        mock_collector.collect.return_value = {
+            "cpu": {"usage": 10.0},
+            "memory": {"percent": 40.0},
+            "disk": {"percent": 50.0},
+            "network": {
+                "bytes_sent": 1000,
+                "bytes_recv": 2000,
+            },
+        }
+
+        mock_channel_layer = MagicMock()
+
+        # WebSocket配信で例外を発生させる
+        mock_channel_layer.group_send = AsyncMock(
+            side_effect=OSError("WebSocket send failed")
+        )
+
+        # 異常終了時の通知は成功させる
+        mock_channel_layer.send = AsyncMock()
+
+        with patch(
+            "monitor.services.live_monitor.SystemCollector",
+            return_value=mock_collector
+        ), patch(
+            "monitor.services.live_monitor.get_channel_layer",
+            return_value=mock_channel_layer
+        ), patch(
+            "monitor.services.live_monitor.stop_session"
+        ) as mock_stop, patch(
+            "monitor.services.live_monitor.database_sync_to_async",
+            side_effect=self.immediate_database_call
+        ):
+
+            await live_monitor.monitor_loop(123)
+
+        # Collectorは1回実行された
+        mock_collector.collect.assert_called_once()
+
+        # WebSocket配信も1回試行された
+        mock_channel_layer.group_send.assert_awaited_once()
+
+        # クライアントにタイムアウト通知が送られた
+        mock_channel_layer.send.assert_awaited_once_with(
+            "client-1",
+            {"type": "monitor.timeout"}
+        )
+
+        # セッション停止処理が1回実行された
+        mock_stop.assert_called_once_with(123)
+
+        # 接続情報と監視状態がクリアされた
+        self.assertEqual(live_monitor._clients, {})
+        self.assertIsNone(live_monitor._monitor_task)
+        self.assertIsNone(live_monitor._session_id)
+
+        self.reset_monitor_state()
+
+
+    async def test_one_client_timeout_does_not_stop_other_client(self):
+        """一方のHeartbeatがタイムアウトしても他方の監視は継続する"""
+
+        self.reset_monitor_state()
+
+        # client-1は正常、client-2は30秒以上Heartbeatがない状態
+        live_monitor._clients["client-1"] = 100
+        live_monitor._clients["client-2"] = 0
+
+        mock_collector = MagicMock()
+        mock_collector.collect.return_value = {
+            "cpu": {"usage": 10.0},
+            "memory": {"percent": 40.0},
+            "disk": {"percent": 50.0},
+            "network": {
+                "bytes_sent": 1000,
+                "bytes_recv": 2000,
+            },
+        }
+
+        mock_channel_layer = MagicMock()
+        mock_channel_layer.group_send = AsyncMock()
+        mock_channel_layer.send = AsyncMock()
+
+        sleep_count = 0
+
+        async def mock_sleep(seconds):
+            nonlocal sleep_count
+            sleep_count += 1
+
+            if sleep_count == 1:
+                # client-1のHeartbeatを更新
+                await live_monitor.update_client_heartbeat(
+                    "client-1"
+                )
+
+            elif sleep_count == 2:
+                # テスト終了のためclient-1も切断
+                live_monitor._clients.clear()
+
+        with patch(
+            "monitor.services.live_monitor.SystemCollector",
+            return_value=mock_collector
+        ), patch(
+            "monitor.services.live_monitor.get_channel_layer",
+            return_value=mock_channel_layer
+        ), patch(
+            "monitor.services.live_monitor.time.monotonic",
+            return_value=101
+        ), patch(
+            "monitor.services.live_monitor.stop_session"
+        ) as mock_stop, patch(
+            "monitor.services.live_monitor.database_sync_to_async",
+            side_effect=self.immediate_database_call
+        ), patch(
+            "monitor.services.live_monitor.asyncio.sleep",
+            side_effect=mock_sleep
+        ):
+
+            await live_monitor.monitor_loop(123)
+
+        # client-2だけがタイムアウト通知を受け取る
+        mock_channel_layer.send.assert_awaited_once_with(
+            "client-2",
+            {"type": "monitor.timeout"}
+        )
+
+        # client-1が残っている間、監視データを2回配信
+        self.assertEqual(
+            mock_channel_layer.group_send.await_count,
+            2
+        )
+
+        self.assertEqual(
+            mock_collector.collect.call_count,
+            2
+        )
+
+        # 最後にclient-1も切断され、監視が終了
+        self.assertEqual(sleep_count, 2)
+        mock_stop.assert_called_once_with(123)
+
+        self.assertEqual(live_monitor._clients, {})
+        self.assertIsNone(live_monitor._monitor_task)
+        self.assertIsNone(live_monitor._session_id)
+
+        self.reset_monitor_state()
+
+
+class DatabaseIntegrityTests(TestCase):
+    """監視セッションと監視データのDB整合性テスト"""
+
+    def setUp(self):
+        self.data = {
+            "cpu": {
+                "usage": 25.5,
+            },
+            "memory": {
+                "percent": 60.0,
+                "used": 6.0,
+                "total": 10.0,
+            },
+            "disk": {
+                "percent": 70.0,
+                "used": 350.0,
+                "total": 500.0,
+            },
+            "network": {
+                "bytes_sent": 1000,
+                "bytes_recv": 2000,
+            },
+        }
+
+    def test_metric_is_linked_to_correct_session(self):
+        """監視データが正しいセッションに紐付くこと"""
+
+        session = start_session()
+
+        metric = save_system_metric(
+            self.data,
+            session.id
+        )
+
+        # 外部キーが正しいこと
+        self.assertEqual(metric.session_id, session.id)
+
+        # セッション側から監視データを取得できること
+        self.assertEqual(session.metrics.count(), 1)
+
+        self.assertEqual(
+            session.metrics.first().id,
+            metric.id
+        )
+
+    def test_metric_remains_after_session_stopped(self):
+        """セッション停止後も監視データが残ること"""
+
+        session = start_session()
+
+        metric = save_system_metric(
+            self.data,
+            session.id
+        )
+
+        stopped_session = stop_session(session.id)
+
+        stopped_session.refresh_from_db()
+        metric.refresh_from_db()
+
+        # セッションが停止していること
+        self.assertEqual(
+            stopped_session.status,
+            MonitoringSession.Status.STOPPED
+        )
+
+        self.assertIsNotNone(stopped_session.ended_at)
+
+        # 監視データが残っていること
+        self.assertTrue(
+            SystemMetric.objects.filter(pk=metric.pk).exists()
+        )
+
+        # 外部キーの関連付けが維持されていること
+        self.assertEqual(
+            metric.session_id,
+            session.id
+        )
+
+    def test_session_deletion_preserves_metric(self):
+        """セッション削除後も監視データが残ること"""
+
+        session = start_session()
+
+        metric = save_system_metric(
+            self.data,
+            session.id
+        )
+
+        session.delete()
+
+        metric.refresh_from_db()
+
+        # 監視データが削除されていないこと
+        self.assertTrue(
+            SystemMetric.objects.filter(pk=metric.pk).exists()
+        )
+
+        # SET_NULLにより外部キーがNULLになること
+        self.assertIsNone(metric.session_id)

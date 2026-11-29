@@ -126,15 +126,18 @@ async def _stop_monitoring_locked():
         print(f"[MONITOR] セッション終了: {session}")
 
 
+
 async def monitor_loop(session_id):
     global _monitor_task, _session_id
 
-    collector = SystemCollector()
-    channel_layer = get_channel_layer()
-
-    save_counter = 0
+    channel_layer = None
 
     try:
+        collector = SystemCollector()
+        channel_layer = get_channel_layer()
+
+        save_counter = 0
+
         while True:
             async with _monitor_lock:
                 now = time.monotonic()
@@ -155,9 +158,7 @@ async def monitor_loop(session_id):
 
                     await channel_layer.send(
                         channel_name,
-                        {
-                            "type": "monitor.timeout",
-                        }
+                        {"type": "monitor.timeout"}
                     )
 
                 if not _clients:
@@ -187,13 +188,66 @@ async def monitor_loop(session_id):
             save_counter += 1
 
             if save_counter >= 5:
-                await database_sync_to_async(
-                    save_system_metric
-                )(data, session_id)
+                try:
+                    await database_sync_to_async(
+                        save_system_metric
+                    )(data, session_id)
 
-                save_counter = 0
+                    print("[MONITOR] 監視データをDBに保存しました")
+
+                except Exception as error:
+                    print(
+                        f"[MONITOR] DB保存に失敗しました: {error}"
+                    )
+
+                finally:
+                    save_counter = 0
+
 
             await asyncio.sleep(1)
 
     except asyncio.CancelledError:
         raise
+
+    except Exception as error:
+        print(f"[MONITOR] 監視中にエラーが発生: {error}")
+
+        # 異常終了した監視タスクの接続情報を整理
+        async with _monitor_lock:
+            disconnected_clients = list(_clients.keys())
+            _clients.clear()
+
+            if _monitor_task is asyncio.current_task():
+                _monitor_task = None
+                _session_id = None
+
+            # セッションを停止
+            try:
+                session = await database_sync_to_async(
+                    stop_session
+                )(session_id)
+
+                print(
+                    f"[MONITOR] 異常終了セッションを停止: "
+                    f"{session}"
+                )
+
+            except Exception as stop_error:
+                print(
+                    f"[MONITOR] セッション停止に失敗: "
+                    f"{stop_error}"
+                )
+
+        # 接続中だったクライアントに切断を通知
+        if channel_layer is not None:
+            for channel_name in disconnected_clients:
+                try:
+                    await channel_layer.send(
+                        channel_name,
+                        {"type": "monitor.timeout"}
+                    )
+                except Exception as send_error:
+                    print(
+                        f"[MONITOR] 切断通知に失敗: "
+                        f"{channel_name}: {send_error}"
+                    )
