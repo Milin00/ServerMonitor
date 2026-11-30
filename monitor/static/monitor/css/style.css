@@ -37,3 +37,37 @@ section {
 .history-table th {
     background-color: #e9edf5;
 }
+
+/* 監視状態 */
+#monitor-status {
+    border: 1px solid #dcdde1;
+    border-left: 5px solid #3498db;
+}
+
+#monitor-status h2 {
+    margin-top: 0;
+}
+
+.status {
+    font-weight: bold;
+}
+
+/* 正常 */
+.status-ok {
+    color: #27ae60;
+}
+
+/* 警告 */
+.status-warning {
+    color: #f39c12;
+}
+
+/* エラー */
+.status-error {
+    color: #e74c3c;
+}
+
+/* 待機中 */
+.status-waiting {
+    color: #7f8c8d;
+}
