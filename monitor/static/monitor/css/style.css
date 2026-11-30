@@ -1,73 +1,287 @@
 
-body {
-    font-family: Arial, sans-serif;
-    margin: 20px;
-    background-color: #f5f6fa;
-    color: #333;
+/* ==============================
+   基本設定
+============================== */
+
+* {
+    box-sizing: border-box;
 }
 
-h1 {
+body {
+    margin: 0;
+    font-family: "Segoe UI", Arial, sans-serif;
+    background-color: #101827;
+    color: #e2e8f0;
+}
+
+.dashboard {
+    min-height: 100vh;
+}
+
+/* ==============================
+   ヘッダー
+============================== */
+
+.header {
+    height: 75px;
+    padding: 0 40px;
+    background-color: #172235;
+    border-bottom: 1px solid #334155;
+
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+
+.header-brand h1 {
+    margin: 0;
+    font-size: 22px;
+    color: #f8fafc;
+    letter-spacing: 0.5px;
+}
+
+.header-brand span {
+    font-size: 11px;
+    color: #94a3b8;
+}
+
+.header-info {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 13px;
+    color: #94a3b8;
+}
+
+.header-indicator {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background-color: #22c55e;
+}
+
+/* ==============================
+   メインコンテンツ
+============================== */
+
+.main-content {
+    max-width: 1500px;
+    margin: 0 auto;
+    padding: 35px 40px;
+}
+
+.page-heading {
     margin-bottom: 30px;
 }
 
+.page-heading h2 {
+    margin: 0 0 8px;
+    font-size: 26px;
+    color: #f8fafc;
+}
+
+.page-heading p {
+    margin: 0;
+    font-size: 14px;
+    color: #94a3b8;
+}
+
+/* ==============================
+   セクション共通
+============================== */
+
 section {
-    background-color: white;
-    padding: 20px;
+    margin-bottom: 30px;
+}
+
+.section-title {
+    margin: 0 0 16px;
+    font-size: 17px;
+    font-weight: 600;
+    color: #e2e8f0;
+}
+
+/* ==============================
+   監視状態カード
+============================== */
+
+.status-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 18px;
+}
+
+.status-card {
+    min-height: 115px;
+    padding: 22px;
+    background-color: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 10px;
+
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 15px;
+}
+
+.status-label {
+    font-size: 13px;
+    color: #94a3b8;
+}
+
+.status-value {
+    font-size: 22px;
+    font-weight: 600;
+    color: #f8fafc;
+}
+
+/* ステータス共通 */
+
+.status {
+    display: inline-block;
+    width: fit-content;
+    padding: 5px 12px;
+    border-radius: 5px;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+/* 正常 */
+
+.status-ok {
+    color: #4ade80;
+    background-color: #14532d;
+}
+
+/* 警告 */
+
+.status-warning {
+    color: #fbbf24;
+    background-color: #713f12;
+}
+
+/* エラー */
+
+.status-error {
+    color: #f87171;
+    background-color: #7f1d1d;
+}
+
+/* 待機中 */
+
+.status-waiting {
+    color: #cbd5e1;
+    background-color: #334155;
+}
+
+/* ==============================
+   グラフカード
+============================== */
+
+.metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 20px;
+}
+
+.metric-card {
+    min-width: 0;
+    padding: 22px;
+    background-color: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 10px;
+
+    transition: border-color 0.2s ease;
+}
+
+.metric-card:hover {
+    border-color: #0e7490;
+}
+
+.metric-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
     margin-bottom: 20px;
-    border-radius: 8px;
+}
+
+.metric-header h4 {
+    margin: 0;
+    font-size: 16px;
+    color: #f1f5f9;
+}
+
+.metric-unit {
+    font-size: 11px;
+    font-weight: 600;
+    color: #38bdf8;
+    letter-spacing: 1px;
 }
 
 .chart-container {
+    position: relative;
     width: 100%;
-    max-width: 900px;
+    height: 280px;
 }
+
+/* ==============================
+   履歴テーブル
+============================== */
 
 .history-table {
     width: 100%;
     border-collapse: collapse;
+    background-color: #1e293b;
+    color: #e2e8f0;
 }
 
 .history-table th,
 .history-table td {
-    border: 1px solid #ccc;
-    padding: 8px;
+    border: 1px solid #334155;
+    padding: 12px;
     text-align: center;
 }
 
 .history-table th {
-    background-color: #e9edf5;
+    background-color: #263449;
+    color: #cbd5e1;
 }
 
-/* 監視状態 */
-#monitor-status {
-    border: 1px solid #dcdde1;
-    border-left: 5px solid #3498db;
+.history-table tr:hover {
+    background-color: #263449;
 }
 
-#monitor-status h2 {
-    margin-top: 0;
+/* ==============================
+   レスポンシブ対応
+============================== */
+
+@media (max-width: 900px) {
+    .metrics-grid {
+        grid-template-columns: 1fr;
+    }
 }
 
-.status {
-    font-weight: bold;
-}
+@media (max-width: 650px) {
+    .header {
+        height: auto;
+        padding: 18px 20px;
+        gap: 15px;
+        flex-wrap: wrap;
+    }
 
-/* 正常 */
-.status-ok {
-    color: #27ae60;
-}
+    .main-content {
+        padding: 25px 18px;
+    }
 
-/* 警告 */
-.status-warning {
-    color: #f39c12;
-}
+    .status-grid {
+        grid-template-columns: 1fr;
+    }
 
-/* エラー */
-.status-error {
-    color: #e74c3c;
-}
+    .page-heading h2 {
+        font-size: 22px;
+    }
 
-/* 待機中 */
-.status-waiting {
-    color: #7f8c8d;
+    .chart-container {
+        height: 240px;
+    }
 }

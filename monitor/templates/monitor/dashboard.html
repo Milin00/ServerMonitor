@@ -1,53 +1,118 @@
+
 {% load static %}
 
 <!DOCTYPE html>
 <html lang="ja">
 <head>
     <meta charset="UTF-8">
-    <title>System Monitor</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>ServerMonitor</title>
+
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <link rel="stylesheet" href="{% static 'monitor/css/style.css' %}">
     <script src="{% static 'monitor/js/dashboard.js' %}" defer></script>
 </head>
+
 <body>
-    <h1>システム監視ダッシュボード</h1>
+    <div class="dashboard">
 
-    <section id="monitor-status">
-        <h2>監視状態</h2>
+        <!-- ヘッダー -->
+        <header class="header">
+            <div class="header-brand">
+                <h1>ServerMonitor</h1>
+                <span>System Monitoring Dashboard</span>
+            </div>
 
-        <p>
-            接続状態：
-            <span id="connection-status" class="status status-waiting">
-                接続待機中
-            </span>
-        </p>
+            <div class="header-info">
+                <span class="header-indicator"></span>
+                <span>Real-time Monitoring</span>
+            </div>
+        </header>
 
-        <p>
-            データ更新状態：
-            <span id="data-status" class="status status-waiting">
-                データ待機中
-            </span>
-        </p>
+        <!-- メインコンテンツ -->
+        <main class="main-content">
 
-        <p>
-            最終更新時刻：
-            <span id="last-update">--:--:--</span>
-        </p>
-    </section>
+            <!-- ページタイトル -->
+            <div class="page-heading">
+                <div>
+                    <h2>システム概要</h2>
+                    <p>システムリソースの使用状況をリアルタイムで監視します。</p>
+                </div>
+            </div>
 
-    <section>
-        <h2>CPU使用率</h2>
-        <canvas id="cpuChart"></canvas>
-    </section>
+            <!-- 監視状態 -->
+            <section class="status-section">
+                <h3 class="section-title">監視状態</h3>
 
-    <section>
-        <h2>メモリ使用率</h2>
-        <canvas id="memoryChart"></canvas>
-    </section>
+                <div class="status-grid">
 
-    <section>
-        <h2>ディスク使用率</h2>
-        <canvas id="diskChart"></canvas>
-    </section>
+                    <div class="status-card">
+                        <span class="status-label">接続状態</span>
+                        <span id="connection-status"
+                              class="status status-waiting">
+                            接続待機中
+                        </span>
+                    </div>
+
+                    <div class="status-card">
+                        <span class="status-label">データ更新状態</span>
+                        <span id="data-status"
+                              class="status status-waiting">
+                            データ待機中
+                        </span>
+                    </div>
+
+                    <div class="status-card">
+                        <span class="status-label">最終更新時刻</span>
+                        <span id="last-update" class="status-value">
+                            --:--:--
+                        </span>
+                    </div>
+
+                </div>
+            </section>
+
+            <!-- リソース監視 -->
+            <section class="metrics-section">
+                <h3 class="section-title">リソース使用状況</h3>
+
+                <div class="metrics-grid">
+
+                    <div class="metric-card">
+                        <div class="metric-header">
+                            <h4>CPU使用率</h4>
+                            <span class="metric-unit">CPU</span>
+                        </div>
+                        <div class="chart-container">
+                            <canvas id="cpuChart"></canvas>
+                        </div>
+                    </div>
+
+                    <div class="metric-card">
+                        <div class="metric-header">
+                            <h4>メモリ使用率</h4>
+                            <span class="metric-unit">MEMORY</span>
+                        </div>
+                        <div class="chart-container">
+                            <canvas id="memoryChart"></canvas>
+                        </div>
+                    </div>
+
+                    <div class="metric-card">
+                        <div class="metric-header">
+                            <h4>ディスク使用率</h4>
+                            <span class="metric-unit">DISK</span>
+                        </div>
+                        <div class="chart-container">
+                            <canvas id="diskChart"></canvas>
+                        </div>
+                    </div>
+
+                </div>
+            </section>
+
+        </main>
+    </div>
 </body>
 </html>

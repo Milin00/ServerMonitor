@@ -61,33 +61,128 @@ function checkDataStatus() {
     }
 }
 
-function createChart(elementId, label) {
+
+function createChart(elementId, label, color) {
     return new Chart(document.getElementById(elementId), {
         type: "line",
+
         data: {
             labels: [],
             datasets: [{
                 label: label + " (%)",
                 data: [],
-                tension: 0.2
+
+                // 線のデザイン
+                borderColor: color,
+                backgroundColor: color.replace("1)", "0.12)"),
+                borderWidth: 2,
+                tension: 0.3,
+
+                // ポイントのデザイン
+                pointRadius: 0,
+                pointHoverRadius: 4,
+                pointHitRadius: 10,
+                pointHoverBackgroundColor: color,
+
+                fill: true
             }]
         },
+
         options: {
             responsive: true,
+            maintainAspectRatio: false,
             animation: false,
+
+            interaction: {
+                mode: "index",
+                intersect: false
+            },
+
+            plugins: {
+                // カードのタイトルと重複するため非表示
+                legend: {
+                    display: false
+                },
+
+                // ツールチップ
+                tooltip: {
+                    backgroundColor: "#0F172A",
+                    titleColor: "#F8FAFC",
+                    bodyColor: "#CBD5E1",
+                    borderColor: "#475569",
+                    borderWidth: 1,
+                    padding: 12,
+                    displayColors: false,
+
+                    callbacks: {
+                        label: function(context) {
+                            return context.dataset.label + ": "
+                                + context.parsed.y.toFixed(1) + "%";
+                        }
+                    }
+                }
+            },
+
             scales: {
+                x: {
+                    grid: {
+                        display: false
+                    },
+                    ticks: {
+                        color: "#94A3B8",
+                        maxTicksLimit: 6,
+                        maxRotation: 0
+                    },
+                    border: {
+                        color: "#475569"
+                    }
+                },
+
                 y: {
                     min: 0,
-                    max: 100
+                    max: 100,
+
+                    grid: {
+                        color: "rgba(148, 163, 184, 0.12)"
+                    },
+
+                    ticks: {
+                        color: "#94A3B8",
+                        stepSize: 20,
+                        callback: function(value) {
+                            return value + "%";
+                        }
+                    },
+
+                    border: {
+                        display: false
+                    }
                 }
             }
         }
     });
 }
 
-const cpuChart = createChart("cpuChart", "CPU使用率");
-const memoryChart = createChart("memoryChart", "メモリ使用率");
-const diskChart = createChart("diskChart", "ディスク使用率");
+
+
+const cpuChart = createChart(
+    "cpuChart",
+    "CPU使用率",
+    "rgba(56, 189, 248, 1)"
+);
+
+const memoryChart = createChart(
+    "memoryChart",
+    "メモリ使用率",
+    "rgba(167, 139, 250, 1)"
+);
+
+const diskChart = createChart(
+    "diskChart",
+    "ディスク使用率",
+    "rgba(74, 222, 128, 1)"
+);
+
 
 function addData(chart, label, value) {
     chart.data.labels.push(label);
