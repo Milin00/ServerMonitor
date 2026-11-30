@@ -1,4 +1,4 @@
-
+import json
 from django.test import TestCase
 from django.utils import timezone
 import psutil
@@ -14,7 +14,7 @@ from monitor.services.session_manager import (
     recover_stale_sessions,
 )
 
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock,AsyncMock
 from django.test import SimpleTestCase
 from monitor.services.collector import SystemCollector
 
@@ -36,6 +36,10 @@ from channels.layers import get_channel_layer
 from django.urls import path
 
 from monitor.consumers import SystemMonitorConsumer
+from channels.db import database_sync_to_async
+from django.test import TransactionTestCase
+
+from django.db import connection
 
 
 class SessionManagerTests(TestCase):
@@ -1743,3 +1747,411 @@ class DatabaseIntegrityTests(TestCase):
 
         # SET_NULLにより外部キーがNULLになること
         self.assertIsNone(metric.session_id)
+
+
+
+
+class SystemMonitorIntegrationTests(TransactionTestCase):
+    """WebSocketとDBを連携させた統合テスト"""
+
+    def setUp(self):
+        self.application = URLRouter([
+            path(
+                "ws/monitor/",
+                SystemMonitorConsumer.as_asgi()
+            )
+        ])
+
+        live_monitor._clients.clear()
+        live_monitor._monitor_task = None
+        live_monitor._session_id = None
+
+    async def test_websocket_connection_creates_session(self):
+        """WebSocket接続時にDBへ監視セッションを作成する"""
+
+        with patch(
+            "monitor.services.live_monitor.monitor_loop",
+            new_callable=AsyncMock
+        ) as mock_loop:
+
+            communicator = WebsocketCommunicator(
+                self.application,
+                "/ws/monitor/"
+            )
+
+            connected, _ = await communicator.connect()
+
+            try:
+                self.assertTrue(connected)
+
+                # DBからRUNNINGセッションを取得
+                def debug_session():
+                    from django.db import connection
+
+                    print("検索側DB:", connection.settings_dict["NAME"])
+
+                    sessions = list(
+                        MonitoringSession.objects.values("id", "status")
+                    )
+
+                    print("DB内のセッション:", sessions)
+
+                    return MonitoringSession.objects.get(
+                        pk=live_monitor._session_id
+                    )
+
+
+                session = await database_sync_to_async(debug_session)()
+
+
+                
+                self.assertIsNotNone(session.pk)
+
+                # セッションIDが一致することを確認
+                self.assertEqual(
+                    live_monitor._session_id,
+                    session.pk
+                )
+
+                # 監視タスクの開始を確認
+                mock_loop.assert_awaited_once_with(
+                    session.pk
+                )
+
+            finally:
+                await communicator.disconnect()
+
+        # 切断後のセッション状態を確認
+        session = await database_sync_to_async(
+            MonitoringSession.objects.get
+        )(pk=session.pk)
+
+        
+        self.assertEqual(
+            session.status,
+            MonitoringSession.Status.STOPPED
+        )
+        self.assertIsNotNone(session.ended_at)
+
+
+    async def test_websocket_receives_system_metrics(self):
+        """WebSocket経由で監視データを受信できる"""
+
+        expected_data = {
+            "cpu_usage": 25.5,
+            "memory_percent": 60.0,
+            "memory_used": 6.0,
+            "memory_total": 10.0,
+            "disk_percent": 70.0,
+            "disk_used": 350.0,
+            "disk_total": 500.0,
+            "bytes_sent": 1000,
+            "bytes_recv": 2000,
+        }
+
+        with patch(
+            "monitor.services.live_monitor.SystemCollector"
+        ) as mock_collector:
+
+            mock_collector.return_value.collect.return_value = (
+                expected_data
+            )
+
+            communicator = WebsocketCommunicator(
+                self.application,
+                "/ws/monitor/"
+            )
+
+            connected, _ = await communicator.connect()
+
+            try:
+                self.assertTrue(connected)
+
+                # WebSocketからデータを受信
+                received_message = await communicator.receive_from(
+                    timeout=3
+                )
+
+                received_data = json.loads(received_message)
+
+                print("Collector呼び出し回数:",
+                mock_collector.return_value.collect.call_count)
+
+                print("受信データ:", received_data)
+
+                # 受信データの内容を検証
+                self.assertEqual(
+                    received_data,
+                    expected_data
+                )
+
+                # Collectorが実際に呼び出されたことを確認
+                self.assertGreater(
+                    mock_collector.return_value.collect.call_count,
+                    0
+                )
+
+            finally:
+                await communicator.disconnect()
+
+    async def test_system_metric_saved_after_five_collections(self):
+        """5回のデータ取得後にDBへ1件保存される"""
+
+        expected_data = {
+            "cpu": {
+                "usage": 25.5
+            },
+            "memory": {
+                "percent": 60.0,
+                "used": 6.0,
+                "total": 10.0
+            },
+            "disk": {
+                "percent": 70.0,
+                "used": 350.0,
+                "total": 500.0
+            },
+            "network": {
+                "bytes_sent": 1000,
+                "bytes_recv": 2000
+            }
+        }
+
+        with patch(
+            "monitor.services.live_monitor.SystemCollector"
+        ) as mock_collector:
+
+            mock_collector.return_value.collect.return_value = (
+                expected_data
+            )
+
+            communicator = WebsocketCommunicator(
+                self.application,
+                "/ws/monitor/"
+            )
+
+            connected, _ = await communicator.connect()
+
+            try:
+                self.assertTrue(connected)
+
+                # 5回分の監視データを受信
+                for _ in range(5):
+                    received_message = await communicator.receive_from(
+                        timeout=3
+                    )
+
+                    received_data = json.loads(received_message)
+
+                    self.assertEqual(
+                        received_data,
+                        expected_data
+                    )
+
+                # DB保存件数を確認
+                session_id = live_monitor._session_id
+
+                def get_metric_count():
+                    return SystemMetric.objects.filter(
+                        session_id=session_id
+                    ).count()
+
+                metric_count = await database_sync_to_async(
+                    get_metric_count
+                )()
+
+                self.assertEqual(metric_count, 1)
+
+                self.assertEqual(
+                    mock_collector.return_value.collect.call_count,
+                    5
+                )
+
+                # DBに保存されたデータの内容を確認
+                metric = await database_sync_to_async(
+                    SystemMetric.objects.get
+                )(session_id=session_id)
+
+                self.assertEqual(metric.cpu_usage, 25.5)
+
+                self.assertEqual(metric.memory_percent, 60.0)
+                self.assertEqual(metric.memory_used, 6.0)
+                self.assertEqual(metric.memory_total, 10.0)
+
+                self.assertEqual(metric.disk_percent, 70.0)
+                self.assertEqual(metric.disk_used, 350.0)
+                self.assertEqual(metric.disk_total, 500.0)
+
+                self.assertEqual(metric.bytes_sent, 1000)
+                self.assertEqual(metric.bytes_recv, 2000)
+
+            finally:
+                await communicator.disconnect()
+
+    
+    async def test_system_metric_saved_after_ten_collections(self):
+        """システム情報を10回取得するとDBに2件保存されることを検証"""
+
+        expected_data = {
+            "cpu": {"usage": 25.5},
+            "memory": {
+                "percent": 60.0,
+                "used": 6.0,
+                "total": 10.0
+            },
+            "disk": {
+                "percent": 70.0,
+                "used": 350.0,
+                "total": 500.0
+            },
+            "network": {
+                "bytes_sent": 1000,
+                "bytes_recv": 2000
+            }
+        }
+
+        # Collectorをモック化
+        with patch(
+            "monitor.services.live_monitor.SystemCollector"
+        ) as mock_collector:
+
+            mock_collector.return_value.collect.return_value = expected_data
+
+            communicator = WebsocketCommunicator(
+                self.application,
+                "/ws/monitor/"
+            )
+
+            connected, _ = await communicator.connect()
+            self.assertTrue(connected)
+
+            session_id = await database_sync_to_async(
+                lambda: MonitoringSession.objects.get(
+                    status="running"
+                ).id
+            )()
+
+            # 10回分のデータを受信
+            for _ in range(10):
+                received = await communicator.receive_json_from(timeout=3)
+                self.assertEqual(received, expected_data)
+
+            # DB保存件数を確認
+            metric_count = await database_sync_to_async(
+                lambda: SystemMetric.objects.filter(
+                    session_id=session_id
+                ).count()
+            )()
+
+            self.assertEqual(metric_count, 2)
+
+            # Collectorの呼び出し回数を確認
+            self.assertEqual(
+                mock_collector.return_value.collect.call_count,
+                10
+            )
+
+            # 保存された各レコードの値を確認
+            metrics = await database_sync_to_async(
+                lambda: list(
+                    SystemMetric.objects.filter(
+                        session_id=session_id
+                    ).order_by("created_at")
+                )
+            )()
+
+            self.assertEqual(len(metrics), 2)
+
+            for metric in metrics:
+                self.assertEqual(metric.cpu_usage, 25.5)
+
+                self.assertEqual(metric.memory_percent, 60.0)
+                self.assertEqual(metric.memory_used, 6.0)
+                self.assertEqual(metric.memory_total, 10.0)
+
+                self.assertEqual(metric.disk_percent, 70.0)
+                self.assertEqual(metric.disk_used, 350.0)
+                self.assertEqual(metric.disk_total, 500.0)
+
+                self.assertEqual(metric.bytes_sent, 1000)
+                self.assertEqual(metric.bytes_recv, 2000)
+
+            await communicator.disconnect()
+
+
+    async def test_multiple_websocket_connections_share_monitoring_task(self):
+        """複数のWebSocket接続で監視タスクが重複起動しないことを検証"""
+
+        async def fake_monitor_loop(session_id):
+            await asyncio.Event().wait()
+
+        with patch(
+            "monitor.services.live_monitor.monitor_loop",
+            new_callable=AsyncMock,
+            side_effect=fake_monitor_loop
+        ) as mock_monitor_loop:
+
+            # 1つ目のWebSocket接続
+            communicator1 = WebsocketCommunicator(
+                self.application,
+                "/ws/monitor/"
+            )
+
+            connected1, _ = await communicator1.connect()
+            self.assertTrue(connected1)
+
+            session_id1 = await database_sync_to_async(
+                lambda: MonitoringSession.objects.get(
+                    status="running"
+                ).id
+            )()
+
+            # 2つ目のWebSocket接続
+            communicator2 = WebsocketCommunicator(
+                self.application,
+                "/ws/monitor/"
+            )
+
+            connected2, _ = await communicator2.connect()
+            self.assertTrue(connected2)
+
+            # セッションが共有されていることを確認
+            session_id2 = await database_sync_to_async(
+                lambda: MonitoringSession.objects.get(
+                    status="running"
+                ).id
+            )()
+
+            self.assertEqual(session_id1, session_id2)
+
+            # 監視タスクが重複起動していないことを確認
+            self.assertEqual(mock_monitor_loop.await_count, 1)
+
+            # 接続数が2であることを確認
+            self.assertEqual(len(live_monitor._clients), 2)
+
+            # 1つ目を切断
+            await communicator1.disconnect()
+
+            # まだ2つ目が接続しているため監視は継続
+            self.assertEqual(len(live_monitor._clients), 1)
+
+            session = await database_sync_to_async(
+                MonitoringSession.objects.get
+            )(id=session_id1)
+
+            self.assertEqual(session.status, "running")
+            self.assertIsNone(session.ended_at)
+
+            # 2つ目も切断
+            await communicator2.disconnect()
+
+            # 全接続が切断されたことを確認
+            self.assertEqual(len(live_monitor._clients), 0)
+
+            session = await database_sync_to_async(
+                MonitoringSession.objects.get
+            )(id=session_id1)
+
+            self.assertEqual(session.status, "stopped")
+            self.assertIsNotNone(session.ended_at)

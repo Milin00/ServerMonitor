@@ -18,11 +18,11 @@ class SystemMonitorConsumer(AsyncWebsocketConsumer):
             self.channel_name
         )
 
-        await self.accept()
-
         self.session_id = await start_monitoring(
             self.channel_name
         )
+
+        await self.accept()
 
     async def disconnect(self, close_code):
         print(

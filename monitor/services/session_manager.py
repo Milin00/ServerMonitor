@@ -3,6 +3,7 @@ from django.utils import timezone
 
 from monitor.models import MonitoringSession
 
+from django.db import connection
 
 def get_active_session():
     """現在実行中の監視セッションを取得する"""
@@ -13,9 +14,10 @@ def get_active_session():
 
 def start_session():
     """監視セッションを開始する"""
+    print("作成側DB:", connection.settings_dict["NAME"])
+
     session = get_active_session()
 
-    # すでに監視中なら既存のセッションを返す
     if session is not None:
         return session
 
