@@ -40,6 +40,7 @@ from channels.db import database_sync_to_async
 from django.test import TransactionTestCase
 
 from django.db import connection
+from django.urls import reverse
 
 
 class SessionManagerTests(TestCase):
@@ -951,6 +952,8 @@ class LiveMonitorTests(SimpleTestCase):
         live_monitor._clients.clear()
         live_monitor._monitor_task = None
         live_monitor._session_id = None
+        # テストごとのイベントループに対応するためロックを再生成
+        live_monitor._monitor_lock = asyncio.Lock()
 
     async def test_start_monitoring(self):
         """最初の接続で監視タスクを開始する"""
@@ -1212,6 +1215,365 @@ class LiveMonitorTests(SimpleTestCase):
 
         self.reset_monitor_state()
 
+    
+    async def test_concurrent_clients_share_single_monitor_task(self):
+        """10クライアントが同時接続しても監視タスクは1つだけ作成される"""
+
+        self.reset_monitor_state()
+
+        client_names = [
+            f"client-{i}"
+            for i in range(10)
+        ]
+
+        with patch(
+            "monitor.services.live_monitor.recover_stale_sessions",
+            return_value=0
+        ) as mock_recover, patch(
+            "monitor.services.live_monitor.start_session",
+            return_value=SimpleNamespace(pk=123)
+        ) as mock_start, patch(
+            "monitor.services.live_monitor.stop_session"
+        ) as mock_stop, patch(
+            "monitor.services.live_monitor.monitor_loop",
+            new_callable=AsyncMock,
+            side_effect=self.wait_forever
+        ) as mock_loop:
+
+            try:
+                # 10クライアントから同時に接続
+                results = await asyncio.gather(
+                    *[
+                        live_monitor.start_monitoring(name)
+                        for name in client_names
+                    ]
+                )
+
+                # 全クライアントが同じセッションIDを取得
+                self.assertEqual(results, [123] * 10)
+
+                # 全クライアントが登録されている
+                self.assertEqual(
+                    len(live_monitor._clients),
+                    10
+                )
+
+                for name in client_names:
+                    self.assertIn(
+                        name,
+                        live_monitor._clients
+                    )
+
+                # セッション作成と復旧処理はそれぞれ1回だけ
+                mock_recover.assert_called_once()
+                mock_start.assert_called_once()
+
+                # 監視タスクが1つだけ作成されている
+                task = live_monitor._monitor_task
+
+                self.assertIsNotNone(task)
+
+                await asyncio.sleep(0)
+
+                mock_loop.assert_awaited_once_with(123)
+
+                # すべてのクライアントが同じタスクを共有
+                self.assertIs(
+                    live_monitor._monitor_task,
+                    task
+                )
+
+                # 途中のクライアントを切断しても監視は継続
+                await live_monitor.stop_monitoring(
+                    client_names[0]
+                )
+
+                self.assertIs(
+                    live_monitor._monitor_task,
+                    task
+                )
+
+                self.assertFalse(task.done())
+
+                mock_stop.assert_not_called()
+
+            finally:
+                # 登録されているクライアントをすべて切断
+                for name in client_names:
+                    if name in live_monitor._clients:
+                        await live_monitor.stop_monitoring(name)
+
+            # 最後の切断で監視タスクとセッションが終了
+            self.assertTrue(task.cancelled())
+
+            self.assertIsNone(live_monitor._monitor_task)
+            self.assertIsNone(live_monitor._session_id)
+
+            self.assertEqual(len(live_monitor._clients), 0)
+
+            mock_stop.assert_called_once_with(123)
+
+    
+    async def test_reconnect_during_stopping(self):
+        """監視停止中の再接続で新しいセッションが正常に開始される"""
+
+        self.reset_monitor_state()
+
+        stop_started = asyncio.Event()
+        allow_stop = asyncio.Event()
+
+        stop_task = None
+        reconnect_task = None
+
+        with patch(
+            "monitor.services.live_monitor.recover_stale_sessions",
+            return_value=0
+        ), patch(
+            "monitor.services.live_monitor.start_session",
+            side_effect=[
+                SimpleNamespace(pk=123),
+                SimpleNamespace(pk=456),
+            ]
+        ) as mock_start, patch(
+            "monitor.services.live_monitor.stop_session"
+        ) as mock_stop, patch(
+            "monitor.services.live_monitor.monitor_loop",
+            new_callable=AsyncMock,
+            side_effect=self.wait_forever
+        ), patch(
+            "monitor.services.live_monitor.database_sync_to_async"
+        ) as mock_db_async:
+
+            # DB処理をテスト内で制御する
+            def fake_database_sync_to_async(func):
+
+                async def execute(*args, **kwargs):
+
+                    if func is mock_stop:
+                        stop_started.set()
+                        await allow_stop.wait()
+
+                    return func(*args, **kwargs)
+
+                return execute
+
+            mock_db_async.side_effect = fake_database_sync_to_async
+
+            try:
+                # client-1が接続
+                session_id = await live_monitor.start_monitoring(
+                    "client-1"
+                )
+
+                self.assertEqual(session_id, 123)
+
+                old_task = live_monitor._monitor_task
+
+                await asyncio.sleep(0)
+
+                # client-1を切断して停止処理を開始
+                stop_task = asyncio.create_task(
+                    live_monitor.stop_monitoring("client-1")
+                )
+
+                # DBの停止処理に到達するまで待機
+                await asyncio.wait_for(
+                    stop_started.wait(),
+                    timeout=2
+                )
+
+                # 停止処理中にclient-2が接続要求
+                reconnect_task = asyncio.create_task(
+                    live_monitor.start_monitoring("client-2")
+                )
+
+                await asyncio.sleep(0)
+
+                # 停止処理中なので接続処理は完了しない
+                self.assertFalse(reconnect_task.done())
+
+                # 古いセッションの停止を許可
+                allow_stop.set()
+
+                await stop_task
+
+                # 新しいセッションの開始を待つ
+                new_session_id = await reconnect_task
+
+                self.assertEqual(new_session_id, 456)
+
+                # セッション開始は2回
+                self.assertEqual(mock_start.call_count, 2)
+
+                # 古いセッションだけが停止されている
+                mock_stop.assert_called_once_with(123)
+
+                # 新しい監視タスクが作成されている
+                new_task = live_monitor._monitor_task
+
+                self.assertIsNotNone(new_task)
+                self.assertIsNot(old_task, new_task)
+
+                # 新しいセッションが現在の状態になっている
+                self.assertEqual(
+                    live_monitor._session_id,
+                    456
+                )
+
+                self.assertIn(
+                    "client-2",
+                    live_monitor._clients
+                )
+
+            finally:
+                # 停止処理が待機したままにならないようにする
+                allow_stop.set()
+
+                if stop_task is not None and not stop_task.done():
+                    await stop_task
+
+                if reconnect_task is not None and not reconnect_task.done():
+                    await reconnect_task
+
+                if "client-2" in live_monitor._clients:
+                    await live_monitor.stop_monitoring("client-2")
+
+
+        
+    async def test_old_monitor_exception_does_not_affect_new_session(self):
+        """古い監視タスクの異常終了が新しいセッションに影響しない"""
+
+        self.reset_monitor_state()
+
+        stop_started = asyncio.Event()
+        allow_stop = asyncio.Event()
+
+        new_task = None
+        old_task = None
+
+        with patch(
+            "monitor.services.live_monitor.SystemCollector"
+        ) as mock_collector, patch(
+            "monitor.services.live_monitor.get_channel_layer",
+            return_value=None
+        ), patch(
+            "monitor.services.live_monitor.stop_session"
+        ) as mock_stop, patch(
+            "monitor.services.live_monitor.database_sync_to_async"
+        ) as mock_db_async:
+
+            # 古い監視タスクで例外を発生させる
+            mock_collector.return_value.collect.side_effect = (
+                RuntimeError("Old monitor failure")
+            )
+
+            # DB停止処理を意図的に待機させる
+            def fake_database_sync_to_async(func):
+
+                async def execute(*args, **kwargs):
+
+                    if func is mock_stop:
+                        stop_started.set()
+                        await allow_stop.wait()
+
+                    return func(*args, **kwargs)
+
+                return execute
+
+            mock_db_async.side_effect = fake_database_sync_to_async
+
+            try:
+                # 新しい監視タスクを作成
+                new_task = asyncio.create_task(
+                    self.wait_forever(456)
+                )
+
+                live_monitor._monitor_task = new_task
+                live_monitor._session_id = 456
+
+                live_monitor._clients["client-new"] = (
+                    asyncio.get_running_loop().time()
+                )
+
+                await asyncio.sleep(0)
+
+                # 古いSession #123の監視タスクを実行
+                old_task = asyncio.create_task(
+                    live_monitor.monitor_loop(123)
+                )
+
+                # 古いタスクの例外処理がDB停止処理に到達するまで待機
+                await asyncio.wait_for(
+                    stop_started.wait(),
+                    timeout=2
+                )
+
+                # 新しいセッションの状態が維持されていることを確認
+                self.assertIs(
+                    live_monitor._monitor_task,
+                    new_task
+                )
+
+                self.assertEqual(
+                    live_monitor._session_id,
+                    456
+                )
+
+                self.assertIn(
+                    "client-new",
+                    live_monitor._clients
+                )
+
+                self.assertFalse(new_task.done())
+
+                # 古いセッションの停止を許可
+                allow_stop.set()
+
+                await old_task
+
+                # 停止対象は古いSession #123だけ
+                mock_stop.assert_called_once_with(123)
+
+                # 古いタスク終了後も新しいセッションは維持
+                self.assertIs(
+                    live_monitor._monitor_task,
+                    new_task
+                )
+
+                self.assertEqual(
+                    live_monitor._session_id,
+                    456
+                )
+
+                self.assertFalse(new_task.done())
+
+            finally:
+                allow_stop.set()
+
+                if old_task is not None and not old_task.done():
+                    await old_task
+
+                if new_task is not None and not new_task.done():
+                    new_task.cancel()
+
+                    try:
+                        await new_task
+                    except asyncio.CancelledError:
+                        pass
+
+                self.reset_monitor_state()
+
+    async def test_update_heartbeat_returns_false_for_unknown_client(self):
+        result = await live_monitor.update_client_heartbeat(
+            "unknown-client"
+        )
+
+        self.assertFalse(result)
+        self.assertNotIn("unknown-client", live_monitor._clients)
+
+
+
+
 
 
 class LiveMonitorLoopTests(SimpleTestCase):
@@ -1277,6 +1639,56 @@ class LiveMonitorLoopTests(SimpleTestCase):
         self.assertIsNone(live_monitor._monitor_task)
         self.assertIsNone(live_monitor._session_id)
         self.assertEqual(len(live_monitor._clients), 0)
+
+        self.reset_monitor_state()
+
+    async def test_monitor_timeout_notification_failure(self):
+        """タイムアウト通知に失敗してもセッションを停止する"""
+
+        self.reset_monitor_state()
+
+        # タイムアウト済みクライアント
+        live_monitor._clients["client-1"] = (
+            live_monitor.time.monotonic()
+            - live_monitor.HEARTBEAT_TIMEOUT
+            - 1
+        )
+
+        live_monitor._session_id = 123
+        live_monitor._monitor_task = asyncio.current_task()
+
+        mock_channel_layer = MagicMock()
+        mock_channel_layer.send = AsyncMock(
+            side_effect=RuntimeError("Notification failed")
+        )
+
+        with patch(
+            "monitor.services.live_monitor.SystemCollector"
+        ), patch(
+            "monitor.services.live_monitor.get_channel_layer",
+            return_value=mock_channel_layer
+        ), patch(
+            "monitor.services.live_monitor.stop_session"
+        ) as mock_stop, patch(
+            "monitor.services.live_monitor.database_sync_to_async",
+            side_effect=self.immediate_database_call
+        ):
+
+            await live_monitor.monitor_loop(123)
+
+        # 通知は失敗している
+        mock_channel_layer.send.assert_awaited_once_with(
+            "client-1",
+            {"type": "monitor.timeout"}
+        )
+
+        # 通知失敗後もセッション停止処理が実行される
+        mock_stop.assert_called_once_with(123)
+
+        # クライアントと監視状態が整理されている
+        self.assertEqual(len(live_monitor._clients), 0)
+        self.assertIsNone(live_monitor._monitor_task)
+        self.assertIsNone(live_monitor._session_id)
 
         self.reset_monitor_state()
 
@@ -1416,6 +1828,57 @@ class LiveMonitorLoopTests(SimpleTestCase):
 
         self.reset_monitor_state()
 
+    async def test_session_stop_failure_is_handled(self):
+        """異常終了後のセッション停止に失敗しても例外を外部に漏らさない"""
+
+        self.reset_monitor_state()
+
+        live_monitor._clients["client-1"] = (
+            live_monitor.time.monotonic()
+        )
+        live_monitor._monitor_task = asyncio.current_task()
+        live_monitor._session_id = 123
+
+        mock_collector = MagicMock()
+        mock_collector.collect.side_effect = OSError(
+            "System information unavailable"
+        )
+
+        mock_channel_layer = MagicMock()
+        mock_channel_layer.send = AsyncMock()
+        mock_channel_layer.group_send = AsyncMock()
+
+        with patch(
+            "monitor.services.live_monitor.SystemCollector",
+            return_value=mock_collector
+        ), patch(
+            "monitor.services.live_monitor.get_channel_layer",
+            return_value=mock_channel_layer
+        ), patch(
+            "monitor.services.live_monitor.stop_session",
+            side_effect=RuntimeError("Session stop failed")
+        ) as mock_stop, patch(
+            "monitor.services.live_monitor.database_sync_to_async",
+            side_effect=self.immediate_database_call
+        ):
+            await live_monitor.monitor_loop(123)
+
+        # セッション停止処理が実行された
+        mock_stop.assert_called_once_with(123)
+
+        # 停止失敗後もクライアントへの通知が実行された
+        mock_channel_layer.send.assert_awaited_once_with(
+            "client-1",
+            {"type": "monitor.timeout"}
+        )
+
+        # 監視状態がリセットされている
+        self.assertEqual(len(live_monitor._clients), 0)
+        self.assertIsNone(live_monitor._monitor_task)
+        self.assertIsNone(live_monitor._session_id)
+
+        self.reset_monitor_state()
+
     
     async def test_database_save_failure_continues_monitoring(self):
         """DB保存に失敗しても監視を継続する"""
@@ -1492,8 +1955,15 @@ class LiveMonitorLoopTests(SimpleTestCase):
 
     async def test_websocket_send_failure_stops_monitoring(self):
         """WebSocket配信に失敗した場合、監視を停止する"""
-
         self.reset_monitor_state()
+
+        live_monitor._clients["client-1"] = (
+            live_monitor.time.monotonic()
+        )
+
+        # 現在のタスクを監視タスクとして登録
+        live_monitor._monitor_task = asyncio.current_task()
+        live_monitor._session_id = 123
 
         live_monitor._clients["client-1"] = (
             live_monitor.time.monotonic()
@@ -1551,6 +2021,74 @@ class LiveMonitorLoopTests(SimpleTestCase):
         mock_stop.assert_called_once_with(123)
 
         # 接続情報と監視状態がクリアされた
+        self.assertEqual(live_monitor._clients, {})
+        self.assertIsNone(live_monitor._monitor_task)
+        self.assertIsNone(live_monitor._session_id)
+
+        self.reset_monitor_state()
+
+    async def test_disconnect_notification_failure_is_handled(self):
+        """異常終了時の切断通知に失敗しても処理を継続する"""
+
+        self.reset_monitor_state()
+
+        live_monitor._clients["client-1"] = (
+            live_monitor.time.monotonic()
+        )
+        live_monitor._monitor_task = asyncio.current_task()
+        live_monitor._session_id = 123
+
+        mock_collector = MagicMock()
+        mock_collector.collect.return_value = {
+            "cpu": {"usage": 10.0},
+            "memory": {"percent": 40.0},
+            "disk": {"percent": 50.0},
+            "network": {
+                "bytes_sent": 1000,
+                "bytes_recv": 2000,
+            },
+        }
+
+        mock_channel_layer = MagicMock()
+
+        # データ配信で異常終了させる
+        mock_channel_layer.group_send = AsyncMock(
+            side_effect=OSError("WebSocket send failed")
+        )
+
+        # 異常終了後の切断通知でも失敗させる
+        mock_channel_layer.send = AsyncMock(
+            side_effect=RuntimeError("Disconnect notification failed")
+        )
+
+        with patch(
+            "monitor.services.live_monitor.SystemCollector",
+            return_value=mock_collector
+        ), patch(
+            "monitor.services.live_monitor.get_channel_layer",
+            return_value=mock_channel_layer
+        ), patch(
+            "monitor.services.live_monitor.stop_session"
+        ) as mock_stop, patch(
+            "monitor.services.live_monitor.database_sync_to_async",
+            side_effect=self.immediate_database_call
+        ):
+
+            await live_monitor.monitor_loop(123)
+
+        # データ配信が1回実行された
+        mock_channel_layer.group_send.assert_awaited_once()
+
+        # 切断通知も1回試行された
+        mock_channel_layer.send.assert_awaited_once_with(
+            "client-1",
+            {"type": "monitor.timeout"}
+        )
+
+        # セッション停止処理が実行された
+        mock_stop.assert_called_once_with(123)
+
+        # 通知に失敗しても監視状態は整理されている
         self.assertEqual(live_monitor._clients, {})
         self.assertIsNone(live_monitor._monitor_task)
         self.assertIsNone(live_monitor._session_id)
@@ -2155,3 +2693,131 @@ class SystemMonitorIntegrationTests(TransactionTestCase):
 
             self.assertEqual(session.status, "stopped")
             self.assertIsNotNone(session.ended_at)
+
+
+
+class MonitorViewTests(TestCase):
+    """画面表示・APIのビューをテスト"""
+
+    def create_metric(self, cpu_usage):
+        """テスト用の監視データを作成"""
+        return SystemMetric.objects.create(
+            cpu_usage=cpu_usage,
+            memory_percent=60.0,
+            memory_used=6.0,
+            memory_total=10.0,
+            disk_percent=70.0,
+            disk_used=350.0,
+            disk_total=500.0,
+            bytes_sent=1000,
+            bytes_recv=2000,
+        )
+
+    def test_index_returns_200(self):
+        """トップページを正常に表示できる"""
+
+        response = self.client.get(reverse("index"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "monitor/index.html")
+
+    def test_index_displays_metric_history(self):
+        """トップページにDBの監視履歴を渡せる"""
+
+        metric1 = self.create_metric(20.0)
+        metric2 = self.create_metric(30.0)
+
+        response = self.client.get(reverse("index"))
+
+        self.assertEqual(response.status_code, 200)
+
+        history = response.context["history"]
+        chart_data = response.context["chart_data"]
+
+        self.assertEqual(len(history), 2)
+        self.assertEqual(
+            {metric.pk for metric in history},
+            {metric1.pk, metric2.pk},
+        )
+
+        self.assertEqual(chart_data["cpu"], [20.0, 30.0])
+        self.assertEqual(chart_data["memory"], [60.0, 60.0])
+        self.assertEqual(chart_data["disk"], [70.0, 70.0])
+
+    def test_index_does_not_create_new_metric(self):
+        """ページ表示だけでは新しい監視データを保存しない"""
+
+        self.create_metric(20.0)
+
+        before_count = SystemMetric.objects.count()
+
+        self.client.get(reverse("index"))
+
+        after_count = SystemMetric.objects.count()
+
+        self.assertEqual(before_count, after_count)
+
+    def test_websocket_test_returns_200(self):
+        """WebSocketテスト画面を表示できる"""
+
+        response = self.client.get(reverse("websocket_test"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(
+            response,
+            "monitor/websocket_test.html",
+        )
+
+    def test_dashboard_returns_200(self):
+        """ダッシュボードを表示できる"""
+
+        response = self.client.get(reverse("dashboard"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(
+            response,
+            "monitor/dashboard.html",
+        )
+
+    def test_metric_history_returns_json(self):
+        """監視履歴をJSON形式で取得できる"""
+
+        self.create_metric(25.5)
+
+        response = self.client.get(reverse("metric_history"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response["Content-Type"],
+            "application/json",
+        )
+
+        data = response.json()
+
+        self.assertEqual(len(data["metrics"]), 1)
+        self.assertEqual(
+            data["metrics"][0]["cpu_usage"],
+            25.5,
+        )
+
+    def test_metric_history_returns_maximum_50_records(self):
+        """監視履歴は最大50件まで取得する"""
+
+        for i in range(55):
+            self.create_metric(float(i))
+
+        response = self.client.get(reverse("metric_history"))
+
+        data = response.json()
+
+        self.assertEqual(len(data["metrics"]), 50)
+
+        # 最新50件が返されることを確認
+        self.assertEqual(
+            data["metrics"][0]["cpu_usage"],
+            5.0,
+        )
+        self.assertEqual(
+            data["metrics"][-1]["cpu_usage"],
+            54.0,
+        )
